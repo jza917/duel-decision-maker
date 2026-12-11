@@ -122,14 +122,14 @@ function makeOrder() {
 function startDuel() {
   cfg.q = $('#ques').value.trim() || 'The decision'; cfg.a = ($('#optA').value.trim() || 'A').toUpperCase(); cfg.b = ($('#optB').value.trim() || 'B').toUpperCase();
   rngS = (G.seed++ * 2654435761 + (performance.now() | 0)) >>> 0;
-  A.reset(); B.reset(); G.order = makeOrder(); G.mode = 'countdown'; G.t = 0; G.time = 0; G.falseStart = false; G.ending = null; G.winner = null; G.queue = []; G.hover = null; G.dark = 0; G.flash = [0, 0]; G.missT = [0, 0]; G.warnT = 0; G.botAimAt = null; G.beeps = 0; G.clickLock = 0;
+  A.reset(); B.reset(); G.order = makeOrder(); G.mode = 'countdown'; G.t = 0; G.time = 0; G.falseStart = false; G.ending = null; G.winner = null; G.queue = []; G.hover = null; G.dark = 0; G.flash = [0, 0]; G.missT = [0, 0]; G.warnT = 0; G.botAimAt = null; G.beeps = 0; G.clickLock = 0; G.pend = null;
   el.title.classList.add('hide'); el.res.classList.add('hide'); el.split.classList.remove('hide'); canvas.focus();
   halves.forEach((h) => h.root.classList.toggle('drug', cfg.drug === 'on'));
 }
 function go() {
   G.mode = 'duel'; G.time = 0; G.unlockAt = G.falseStart ? 1.5 : 0;
   const n = cfg.controls === 'mouse' ? 1 : 4;
-  A.begin(G.order, n, rng); B.begin(G.order, 4, rng); A.t0 = G.unlockAt; B.t0 = 0;
+  A.begin(G.order, n, rng, cfg.controls === 'mouse'); B.begin(G.order, 4, rng); A.t0 = G.unlockAt; B.t0 = 0;
   G.botNext = 0.35 + rng() * 0.2;
 }
 function fire(st, hit) {
@@ -179,9 +179,17 @@ function pickables() {
   if (A.cur.id === 'rack' && A.parts.slide.seated) out.push({ id: 'slide', obj: A.parts.slide.obj });
   return out;
 }
+// picking is done on screen, not by ray: a part counts when the pointer is inside its outline or within PICK_PAD px of it,
+// and the nearest outline wins, so small parts (spring, round) get a finger-sized target and hands never block a click
+const PICK_PAD = 30;
+function boxOf(obj) { const bb = new THREE.Box3().setFromObject(obj); let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9; for (let i = 0; i < 8; i++) { const p = project(V(i & 1 ? bb.max.x : bb.min.x, i & 2 ? bb.max.y : bb.min.y, i & 4 ? bb.max.z : bb.min.z)); x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); } return { x0, y0, x1, y1 }; }
 function hoverAt(x, y) {
-  if (x < 0 || x > VIEW || y < 0 || y > VIEW) return null; const r = rayA(x, y); let best = null;
-  for (const c of pickables()) { const bb = new THREE.Box3().setFromObject(c.obj).expandByScalar(0.012); const hit = r.ray.intersectBox(bb, V(0, 0, 0)); if (hit) { const d = r.ray.distanceToPoint(bb.getCenter(V(0, 0, 0))); if (!best || d < best.d) best = { id: c.id, d, bb }; } }
+  if (x < 0 || x > VIEW || y < 0 || y > VIEW) return null; let best = null;
+  for (const c of pickables()) {
+    const b = boxOf(c.obj), d = Math.hypot(Math.max(b.x0 - x, 0, x - b.x1), Math.max(b.y0 - y, 0, y - b.y1)); if (d > PICK_PAD) continue;
+    const cd = Math.hypot(x - (b.x0 + b.x1) / 2, y - (b.y0 + b.y1) / 2);
+    if (!best || d < best.d - 0.5 || (d <= best.d + 0.5 && cd < best.cd)) best = { id: c.id, d, cd, b };
+  }
   return best;
 }
 function playerClick(x, y) {
@@ -193,8 +201,8 @@ function playerClick(x, y) {
   }
   if (cfg.controls === 'mouse' && A.phase === 'build' && G.clickLock <= 0) {
     const h = hoverAt(x, y); if (!h) return;
-    if (h.id === A.cur.part && !A.busy()) { A.input('*'); sfx.key(); }
-    else if (h.id !== A.cur.part) { A.wrong++; A.badT = 1.1; G.clickLock = 0.5; sfx.bad(); }
+    if (h.id === A.cur.part) { if (!A.busy()) { A.input('*'); sfx.key(); } else G.pend = h.id; }   // a click made while the last part is still seating is kept, not dropped
+    else { A.wrong++; A.badT = 1.1; G.clickLock = 0.5; sfx.bad(); }
   }
 }
 window.addEventListener('keydown', (e) => { if (e.target && e.target.tagName === 'INPUT') return; const d = KEYMAP[e.code]; if (d && (G.mode === 'duel' || G.mode === 'countdown')) { e.preventDefault(); if (!e.repeat) playerKey(d); } });
@@ -214,6 +222,8 @@ function step(dt) {
   if (G.mode === 'duel') {
     G.time += dt; if (G.clickLock > 0) G.clickLock -= dt;
     while (G.queue.length && G.queue[0].at <= G.time) applyInput(G.queue.shift().d);
+    if (G.pend && !G.ending && A.phase === 'build' && A.cur && !A.busy()) { if (A.cur.part === G.pend && G.clickLock <= 0 && pickables().some((c) => c.id === G.pend)) { A.input('*'); sfx.key(); } G.pend = null; }
+    if (G.pend && A.phase !== 'build') G.pend = null;
     // bot
     const bp = BOTS[cfg.bot], slow = cfg.drug === 'on' ? 1.3 : 1;
     if (!G.ending) {
@@ -291,7 +301,6 @@ function drawHud() {
     const hp = project(B.headWorld()); o += `<div class="aimlab" style="left:${Math.min(660, hp.x + 130).toFixed(0)}px;top:${(hp.y - 70).toFixed(0)}px"><b>PUT THE DOT ON THE HEAD</b><div class="s"><span>STEADY</span><span>${'<i class="on"></i>'.repeat(n)}${'<i></i>'.repeat(9 - n)}</span></div></div>`;
   }
   if (duel && cfg.controls === 'mouse' && A.phase === 'build' && !G.ending) {
-    const boxOf = (obj) => { const bb = new THREE.Box3().setFromObject(obj); let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9; for (let i = 0; i < 8; i++) { const p = project(V(i & 1 ? bb.max.x : bb.min.x, i & 2 ? bb.max.y : bb.min.y, i & 4 ? bb.max.z : bb.min.z)); x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); } return { x0, y0, x1, y1 }; };
     for (const c of pickables()) {
       const b = boxOf(c.obj), idx = A.steps.findIndex((s, j) => j >= A.si && s.part === c.id), hot = G.hover && G.hover.id === c.id, right = c.id === A.cur.part;
       if (hot) o += `<div class="hbox ${right ? '' : 'no'}" style="left:${(b.x0 - 8).toFixed(0)}px;top:${(b.y0 - 8).toFixed(0)}px;width:${(b.x1 - b.x0 + 16).toFixed(0)}px;height:${(b.y1 - b.y0 + 16).toFixed(0)}px"></div>`;
@@ -341,6 +350,11 @@ async function boot() {
     state() { return { mode: G.mode, time: +G.time.toFixed(2), order: G.order, a: { phase: A.phase, si: A.si, k: A.k, wrong: A.wrong, out: A.out, shots: A.shots }, b: { phase: B.phase, si: B.si, k: B.k, wrong: B.wrong, out: B.out, shots: B.shots }, winner: G.winner ? G.winner.name : null, falseStart: G.falseStart }; },
     seqA() { return A.cur ? A.cur.seq.slice(A.k) : []; },
     screen(what) { if (what === 'head') return project(B.headWorld()); const p = A.parts[what]; return project(new THREE.Box3().setFromObject(p.obj).getCenter(V(0, 0, 0))); },
+    // test only: share of each loose part (5x5 sample grid) hidden behind the player's own arms, hands or held gun
+    blocked() { const occ = []; for (const k of ['R', 'L']) { const a = A.arms[k]; occ.push(a.e, a.f, a.h); } occ.push(A.gun); const out = {}; const rc = new THREE.Raycaster(); rc.layers.mask = A.cam.layers.mask; rc.camera = A.cam;
+      for (const c of pickables()) { const bb = new THREE.Box3().setFromObject(c.obj); let n = 0, hid = 0; for (let i = 0; i < 5; i++) for (let j = 0; j < 5; j++) { const p = V(bb.min.x + (bb.max.x - bb.min.x) * (i + 0.5) / 5, bb.max.y, bb.min.z + (bb.max.z - bb.min.z) * (j + 0.5) / 5); const o = A.cam.getWorldPosition(V(0, 0, 0)), d = p.clone().sub(o), L = d.length(); rc.set(o, d.normalize()); rc.far = L - 0.01; n++; if (rc.intersectObjects(occ, true).length) hid++; } out[c.id] = +(hid / n).toFixed(2); }
+      return out; },
+    rect(what) { return boxOf(A.parts[what].obj); }, hover() { return G.hover ? G.hover.id : null; },
     toTitle, render() { drawHud(); render(); },
   };
 }

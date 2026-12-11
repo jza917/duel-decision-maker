@@ -6,8 +6,10 @@ const basisQ = (x, y, z) => new Q().setFromRotationMatrix(new M4().makeBasis(x, 
 const TRAY_Q = basisQ(V(0, 1, 0), V(1, 0, 0), V(0, 0, -1));          // gun on its side, muzzle away
 const WORK_Q = new Q().setFromEuler(new THREE.Euler(0, 0.42, 0)).multiply(new Q().setFromEuler(new THREE.Euler(-0.5, 0, 0))).multiply(basisQ(V(0, 0, -1), V(0, 1, 0), V(1, 0, 0)));
 const WORK_P = V(-0.075, 0.955, 0.40);
+const WORK_P_M = V(-0.27, 0.965, 0.37);                             // mouse-only: gun held off to the left so the tray stays in view
 const TRAY_Z = 0.355, MAT_Y = 0.7555;
-const TRAY_X = { gun: -0.165, slide: -0.058, barrel: 0.0, spring: 0.05, mag: 0.14, round: 0.223 };
+const TRAY_X = { gun: -0.205, slide: -0.1, barrel: -0.03, spring: 0.035, mag: 0.122, round: 0.21 };
+const MAG_TURN = new Q().setFromEuler(new THREE.Euler(0, Math.PI / 2, 0));   // magazine lies lengthwise like the other parts, so every part has clear space either side
 const UA = 0.30, FA = 0.275;
 export const STEP_DEFS = {
   barrel: { label: 'BARREL', title: 'SEAT THE BARREL', part: 'barrel' },
@@ -78,8 +80,8 @@ export class Station {
       round: mk(n.round, 'mag', V(0, 0.045, 0.02)),
     };
     // tray poses (station local): rotate as if the whole gun lay on its side, then centre each part on its slot
-    const place = (geoObj, gunQ, x) => {
-      const q = TRAY_Q.clone().multiply(gunQ); const bb = new THREE.Box3();
+    const place = (geoObj, gunQ, x, turn) => {
+      const q = TRAY_Q.clone().multiply(gunQ); if (turn) q.premultiply(turn); const bb = new THREE.Box3();
       geoObj.traverse((m) => {
         if (!m.isMesh) return; m.geometry.computeBoundingBox(); const b = m.geometry.boundingBox; m.updateMatrix();
         for (let i = 0; i < 8; i++) { const c = V(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z); if (m !== geoObj) c.applyMatrix4(m.matrix); bb.expandByPoint(c.applyQuaternion(q)); }
@@ -90,7 +92,7 @@ export class Station {
     const idq = new Q();
     this.gunTray = place(n.frame, idq, TRAY_X.gun);
     for (const k of ['barrel', 'spring', 'slide']) this.parts[k].tray = place(this.parts[k].obj, idq, TRAY_X[k]);
-    this.parts.mag.tray = place(n.mag, magQ, TRAY_X.mag);
+    this.parts.mag.tray = place(n.mag, magQ, TRAY_X.mag, MAG_TURN);
     this.parts.round.tray = place(n.round, magQ.clone().multiply(n.round.quaternion), TRAY_X.round);
     for (const k in this.parts) this.world.scene.add(this.parts[k].obj);
     this.muzzle = new THREE.Object3D(); this.muzzle.position.set(0, 0.053, 0.165); this.gun.add(this.muzzle);
@@ -102,7 +104,7 @@ export class Station {
   reset() {
     this.phase = 'idle'; this.steps = []; this.si = 0; this.k = 0; this.lock = 0; this.badT = 0; this.wrong = 0; this.shots = 0;
     this.tAssembled = null; this.tShot = null; this.cocked = false; this.out = false; this.outT = 0; this.kick = 0; this.rackP = 0; this.rackT = 0; this.rackSnap = 0;
-    this.aimDir = null; this.gunT = 0; this.gunFrom = null; this.gunPose = 'tray'; this.poseT = 1;
+    this.manual = false; this.aimDir = null; this.gunT = 0; this.gunFrom = null; this.gunPose = 'tray'; this.poseT = 1;
     for (const k in this.parts) { const p = this.parts[k]; p.p = 0; p.pt = 0; p.seated = false; this.world.scene.add(p.obj); p.obj.position.copy(this.L2W(p.tray.pos)); p.obj.quaternion.copy(this.QW(p.tray.quat)); }
     this.gun.position.copy(this.L2W(this.gunTray.pos)); this.gun.quaternion.copy(this.QW(this.gunTray.quat));
     this.hammer.rotation.x = 0; this.trigger.rotation.x = 0;
@@ -112,7 +114,9 @@ export class Station {
     this.flashSprite.visible = false; this.flashT = 0;
   }
 
-  begin(order, seqLen, rng) {
+  // manual: the player picks parts with the mouse, so the hands keep clear of the tray until a part is clicked
+  begin(order, seqLen, rng, manual = false) {
+    this.manual = manual;
     this.steps = order.map((id) => ({ id, ...STEP_DEFS[id], seq: genSeq(seqLen, rng) }));
     this.si = 0; this.k = 0; this.phase = 'build'; this.setPose('work');
   }
@@ -148,7 +152,7 @@ export class Station {
     this.poseT = Math.min(1, this.poseT + dt / 0.42); const e = this.poseT * this.poseT * (3 - 2 * this.poseT);
     let tp, tq;
     if (this.gunPose === 'tray') { tp = this.L2W(this.gunTray.pos); tq = this.QW(this.gunTray.quat); }
-    else if (this.gunPose === 'work') { tp = this.L2W(WORK_P); tp.y += Math.sin(t * 2.1 + this.id) * 0.003; tq = this.QW(WORK_Q); }
+    else if (this.gunPose === 'work') { tp = this.L2W(this.manual ? WORK_P_M : WORK_P); tp.y += Math.sin(t * 2.1 + this.id) * 0.003; tq = this.QW(WORK_Q); }
     else {
       tp = this.L2W(V(0.0, 1.225, 0.66)); const tgt = aimTarget || this.L2W(V(0, 1.15, -0.6));
       const ref = this.L2W(V(0, 1.19, -0.56)).sub(tp).normalize(), dd = tgt.clone().sub(tp).normalize(), ang = ref.angleTo(dd); if (ang > 0.2) dd.copy(ref.clone().lerp(dd, 0.2 / ang).normalize());
@@ -212,13 +216,14 @@ export class Station {
       const F = gd(0, 0.2, 1); rigid = this.poseT >= 1;
       tg.R = { W: gp(-0.03, -0.047, -0.086), F, N: gd(1, 0, 0) };
       tg.L = { W: gp(0.045, -0.06, -0.082), F, N: gd(-1, 0, 0) };
-      if (this.phase === 'build' || this.phase === 'racking') tg.L = { W: gp(0.085, 0.03, -0.035 - 0.043 * this.rackP), F: gd(-1, 0.45, 0.1), N: gd(-0.3, -1, 0) };
+      if (this.phase === 'racking' || (this.phase === 'build' && (!this.manual || this.rackP > 0.02))) tg.L = { W: gp(0.085, 0.03, -0.035 - 0.043 * this.rackP), F: gd(-1, 0.45, 0.1), N: gd(-0.3, -1, 0) };
     } else if (this.phase !== 'idle') {
       // left hand cradles the grip from below, fingers curling up the far side
       tg.L = { W: gp(-0.066, -0.079, -0.014), F: gd(1, 0.08, 0), N: gd(0, 1, 0) };
       let q = null;
       if (this.activePart) q = this.activePart.obj.getWorldPosition(V(0, 0, 0));
-      else if (this.rackP > 0.02 || (this.cur && this.cur.id === 'rack')) q = this.parts.slide.obj.getWorldPosition(V(0, 0, 0)).addScaledVector(up, 0.02);
+      else if (this.rackP > 0.02 || this.phase === 'racking' || (!this.manual && this.cur && this.cur.id === 'rack')) q = this.parts.slide.obj.getWorldPosition(V(0, 0, 0)).addScaledVector(up, 0.02);
+      else if (this.manual) tg.R = { W: this.L2W(V(0.3, 0.80, 0.6)), F: fwd.clone().addScaledVector(up, -0.12).addScaledVector(right, 0.2).normalize(), N: up.clone().negate() };
       else if (this.cur) { const p = this.parts[this.cur.part]; q = p.obj.getWorldPosition(V(0, 0, 0)).addScaledVector(up, 0.07); }
       if (q) { const rf = fwd.clone().multiplyScalar(0.5).addScaledVector(up, -0.6).addScaledVector(right, -0.45).normalize(); tg.R = { W: q.clone().addScaledVector(rf, -0.15).addScaledVector(right, 0.02), F: rf, N: up.clone().negate().addScaledVector(right, -0.5).normalize() }; }
     }
